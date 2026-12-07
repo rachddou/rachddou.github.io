@@ -26,7 +26,7 @@ CLASS_COLORS = ["#8C564B", "#E07B39", "#1F77B4", "#E8B33A", "#D62728", "#9467BD"
 
 def setup(data_url):
     """Prepare the plots, fix the random seeds and return the device: 'cuda' (GPU, e.g. a T4 on Kaggle or Colab) if
-    there is one, else 'mps' (Apple GPU), else 'cpu' (part 1 is fine on a CPU; the trainings of parts 2 and 3 are slower)."""
+    there is one, else 'mps' (Apple GPU), else 'cpu' (part 1 is fine on a CPU; the two trainings of part 2 are slower)."""
     global _data_url
     _data_url = data_url
     plt.rcParams["figure.dpi"] = 100
@@ -38,7 +38,7 @@ def setup(data_url):
     if torch.backends.mps.is_available():
         print("Apple GPU found (mps)")
         return "mps"
-    print("No GPU: everything runs on the CPU (the training of part 3 takes several minutes).")
+    print("No GPU: everything runs on the CPU (the two trainings of part 2 take several minutes each).")
     return "cpu"
 
 
@@ -211,6 +211,19 @@ STEPS = 73                        # steps of 2017
 SPLITS = ["train", "valid", "test", "belle-ile"]
 
 
+MIN_FIELDS = 100                  # a class needs at least this many training fields to be kept
+
+
+def _kept_classes(y, split):
+    """BreizhCrops has 9 classes; sunflower, nuts and orchards are almost absent from our training fields (0, 0 and 74):
+    only the classes with at least MIN_FIELDS training fields are kept (6). Returns the kept old indices and the
+    old -> new map (-1: removed)."""
+    kept = np.array([k for k in range(int(y.max()) + 1) if (y[split == "train"] == k).sum() >= MIN_FIELDS])
+    new = np.full(int(y.max()) + 1, -1)
+    new[kept] = np.arange(kept.size)
+    return kept, new
+
+
 def load_ndvi_series():
     """NDVI of BreizhCrops fields (Sentinel-2 L1C 2017) on a 5-day grid (73 steps from 1 January): the highest NDVI of
     the clear acquisitions of each 5 days, NaN where there is none. Splits by department: train FRH01, valid FRH03,
@@ -219,22 +232,25 @@ def load_ndvi_series():
     crop; class_names, doy (day of the year of each step); examples: raw acquisitions of four test fields."""
     with np.load(download("tp4_bzh_ndvi.npz")) as f:
         z = {k: f[k] for k in f.files}
-    ndvi, split = z["ndvi"], z["split"]
+    kept, new = _kept_classes(z["y"], z["split"])
+    keep_rows = new[z["y"]] >= 0                        # the fields of the removed classes leave every split
+    ndvi, split, labels = z["ndvi"][keep_rows], z["split"][keep_rows], new[z["y"][keep_rows]]
+    row_of = np.cumsum(keep_rows) - 1                   # row of an original field among the kept ones
     steps = np.arange(ndvi.shape[1])
     filled = np.empty_like(ndvi)
     for i in range(len(ndvi)):
         ok = np.isfinite(ndvi[i])
         filled[i] = np.interp(steps, steps[ok], ndvi[i, ok])
     mean, sd = float(filled[split == "train"].mean()), float(filled[split == "train"].std())
-    data = {"class_names": [str(c) for c in z["class_names"]], "doy": z["doy"],
-            "examples": [{"name": str(z["example_classes"][k]), "row": int(z[f"example{k}_row"]),
+    data = {"class_names": [str(z["class_names"][k]) for k in kept], "doy": z["doy"],
+            "examples": [{"name": str(z["example_classes"][k]), "row": int(row_of[int(z[f"example{k}_row"])]),
                           "doy": z[f"example{k}_doy"], "ndvi": z[f"example{k}_ndvi"], "clear": z[f"example{k}_clear"]}
                          for k in range(len(z["example_classes"]))]}
     for name in SPLITS:
         keep = split == name
         data["ndvi_" + name] = ndvi[keep]
         data["x_" + name] = ((filled[keep] - mean) / sd)[:, None].astype(np.float32)
-        data["y_" + name] = z["y"][keep]
+        data["y_" + name] = labels[keep]
     for e in data["examples"]:                          # row of the example among the test fields
         e["row"] = int(np.cumsum(split == "test")[e["row"]] - 1)
     return data
@@ -287,29 +303,33 @@ def plot_class_curves(data):
 
 # ---------- Part 2: BreizhCrops, the benchmark input ----------
 
-PRETRAINED = ["LSTM", "TempCNN", "Transformer"]
+PRETRAINED = ["LSTM", "TempCNN"]               # the pretrained models compared in the TP
 
 
 def load_classification():
     """The input of the BreizhCrops benchmark: 45 acquisitions of 2017 drawn at random and sorted, 13 bands of
-    Sentinel-2 L1C (reflectance, clouds included), the declared crop (9 classes). Same fields and splits as
+    Sentinel-2 L1C (reflectance, clouds included), the declared crop (6 classes: sunflower, nuts and orchards,
+    almost absent from the training fields, are removed). Same fields and splits as
     load_ndvi_series. x_* (N, 13, 45) float32 standardised per band with the training fields (for your networks);
     raw_* (N, 45, 13) as the package gives it (for its pretrained models); y_* (N,); class_names, bands;
     pretrained_*: {model: predicted classes} of the package's pretrained models (trained on about 500,000 fields of
     FRH01-FRH03), computed once with prepare_breizhcrops.py."""
     with np.load(download("tp4_bzh_classify.npz")) as f:
         z = {k: f[k] for k in f.files}
-    raw = z["x"].astype(np.float32)
-    split = z["split"]
+    kept, new = _kept_classes(z["y"], z["split"])
+    keep_rows = new[z["y"]] >= 0                        # the fields of the removed classes leave every split
+    raw = z["x"][keep_rows].astype(np.float32)
+    split, labels = z["split"][keep_rows], new[z["y"][keep_rows]]
     mean = raw[split == "train"].mean(axis=(0, 1))
     std = raw[split == "train"].std(axis=(0, 1))
-    data = {"class_names": [str(c) for c in z["class_names"]], "bands": [str(b) for b in z["bands"]]}
+    data = {"class_names": [str(z["class_names"][k]) for k in kept], "bands": [str(b) for b in z["bands"]]}
     for name in SPLITS:
         keep = split == name
         data["raw_" + name] = raw[keep]
         data["x_" + name] = ((raw[keep] - mean) / std).transpose(0, 2, 1).copy()
-        data["y_" + name] = z["y"][keep]
-        data["pretrained_" + name] = {m: z[f"pred_{m}"][keep] for m in PRETRAINED if f"pred_{m}" in z}
+        data["y_" + name] = labels[keep]
+        # the pretrained models predict the 9 classes: a removed class (-1) counts as a wrong prediction
+        data["pretrained_" + name] = {m: new[z[f"pred_{m}"][keep_rows][keep]] for m in PRETRAINED if f"pred_{m}" in z}
     return data
 
 
@@ -348,15 +368,17 @@ def predict(model, x, device="cpu", batch_size=512):
 
 
 def scores(pred, y, n_classes):
-    """accuracy, mean_f1 (mean of the F1 of the classes), f1 (per class), confusion (true x predicted), pred."""
+    """accuracy, mean_f1 (mean of the F1 of the classes present in y), f1 (per class), confusion (true x predicted),
+    pred. A prediction -1 (a class the TP does not keep) counts as wrong."""
     confusion = np.zeros((n_classes, n_classes), int)
-    np.add.at(confusion, (y, pred), 1)
+    valid = pred >= 0
+    np.add.at(confusion, (y[valid], pred[valid]), 1)
     hits = np.diag(confusion)
+    count = np.bincount(y, minlength=n_classes)
     precision = hits / np.maximum(confusion.sum(0), 1)
-    recall = hits / np.maximum(confusion.sum(1), 1)
+    recall = hits / np.maximum(count, 1)
     f1 = np.where(hits > 0, 2 * precision * recall / np.maximum(precision + recall, 1e-12), 0.0)
-    present = confusion.sum(1) > 0
-    return {"accuracy": float(hits.sum() / len(y)), "mean_f1": float(f1[present].mean()), "f1": f1,
+    return {"accuracy": float(hits.sum() / len(y)), "mean_f1": float(f1[count > 0].mean()), "f1": f1,
             "confusion": confusion, "pred": pred}
 
 
@@ -404,6 +426,40 @@ def train(model, data, epochs=30, device="cpu", lr=3e-3, batch_size=64, seed=0):
 
 
 # ---------- Part 2: display ----------
+
+def plot_histories(histories):
+    """Training loss and validation mean F1 of each epoch, one line per model: {name: history of train()}."""
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(11, 3.2))
+    for name, h in histories.items():
+        epochs = np.arange(1, len(h["loss"]) + 1)
+        ax.plot(epochs, h["loss"], label=name)
+        bx.plot(epochs, h["valid_f1"], label=name)
+    ax.set_xlabel("epoch")
+    ax.set_ylabel("training loss")
+    bx.set_xlabel("epoch")
+    bx.set_ylabel("validation mean F1")
+    bx.set_ylim(0, 1)
+    ax.legend(fontsize=8)
+    plt.tight_layout()
+    plt.show()
+
+
+def plot_input_gradients(models, x, y, device="cpu"):
+    """For each model {name: model}: the norm of the gradient of the loss with respect to the input of each step,
+    averaged over the series x (N, channels, T) of classes y: how much each date can still change the training."""
+    fig, ax = plt.subplots(figsize=(8, 3.2))
+    for name, model in models.items():
+        model.eval()
+        u = torch.as_tensor(x).to(device).requires_grad_(True)
+        loss = F.cross_entropy(model(u), torch.as_tensor(y).long().to(device))
+        loss.backward()
+        ax.semilogy(np.arange(1, u.shape[2] + 1), u.grad.norm(dim=1).mean(0).cpu().numpy(), label=name)
+    ax.set_xlabel("step of the series (the last one is read just before the output)")
+    ax.set_ylabel("gradient norm (log scale)")
+    ax.legend(fontsize=8)
+    plt.tight_layout()
+    plt.show()
+
 
 def plot_f1(results, classes):
     """F1 of each class for each method: {method: scores()}."""
