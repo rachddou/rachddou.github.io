@@ -204,46 +204,37 @@ def show_break_maps(maps, marks=()):
     plt.show()
 
 
-# ---------- Part 2: BreizhCrops, forecasting ----------
+# ---------- Part 2: BreizhCrops, NDVI series ----------
 
 STEP_DAYS = 5                     # one step of the grid
 STEPS = 73                        # steps of 2017
-N_LEADS = 6                       # forecasts 1 to 6 steps ahead (5 to 30 days)
 SPLITS = ["train", "valid", "test", "belle-ile"]
 
 
-def load_forecasting():
-    """NDVI of BreizhCrops fields (Sentinel-2 L1C 2017), one window per field: the 73 steps of 5 days from 1 January,
-    h_0 = 0. NDVI of a step: the highest of the clear acquisitions of the 5 days (NaN if none). Values standardised
-    with the training fields: (NDVI - ndvi_mean) / ndvi_sd. Splits by department: train FRH01, valid FRH03, test FRH04
-    (without Belle-Île), belle-ile (out-of-distribution test).
-    x_* (N, 3, 73) float32: input of each step: the last clear NDVI (carried forward: nothing from the future; 0, the
-    mean, before the first one), sine and cosine of the day of the year; y_* (N, 73, 6): the NDVI 1 to 6 steps (5 to
-    30 days) after each step where observed, NaN elsewhere; crop_* (N,): declared crop; ndvi_* (N, 73): the series in
-    NDVI; class_names, doy, ndvi_mean, ndvi_sd; examples: raw acquisitions of four test fields."""
-    with np.load(download("tp4_bzh_forecast.npz")) as f:
+def load_ndvi_series():
+    """NDVI of BreizhCrops fields (Sentinel-2 L1C 2017) on a 5-day grid (73 steps from 1 January): the highest NDVI of
+    the clear acquisitions of each 5 days, NaN where there is none. Splits by department: train FRH01, valid FRH03,
+    test FRH04 (without Belle-Île), belle-ile. ndvi_* (N, 73) with NaN; x_* (N, 1, 73) float32: the same series with
+    its gaps filled by linear interpolation, standardised with the training fields (for a network); y_* (N,) declared
+    crop; class_names, doy (day of the year of each step); examples: raw acquisitions of four test fields."""
+    with np.load(download("tp4_bzh_ndvi.npz")) as f:
         z = {k: f[k] for k in f.files}
     ndvi, split = z["ndvi"], z["split"]
-    mean, sd = float(np.nanmean(ndvi[split == "train"])), float(np.nanstd(ndvi[split == "train"]))
-    std = (ndvi - mean) / sd
-    carried = std.copy()
-    for i in range(1, STEPS):
-        carried[:, i] = np.where(np.isnan(carried[:, i]), carried[:, i - 1], carried[:, i])
-    carried = np.nan_to_num(carried)
-    future = np.full(std.shape + (N_LEADS,), np.nan, np.float32)
-    for h in range(1, N_LEADS + 1):
-        future[:, :-h, h - 1] = std[:, h:]
-    phase = (z["doy"] - 1) / 365.0
-    x = np.stack([carried, np.broadcast_to(np.sin(2 * np.pi * phase), carried.shape),
-                  np.broadcast_to(np.cos(2 * np.pi * phase), carried.shape)], axis=1).astype(np.float32)
-    data = {"class_names": [str(c) for c in z["class_names"]], "doy": z["doy"], "ndvi_mean": mean, "ndvi_sd": sd,
+    steps = np.arange(ndvi.shape[1])
+    filled = np.empty_like(ndvi)
+    for i in range(len(ndvi)):
+        ok = np.isfinite(ndvi[i])
+        filled[i] = np.interp(steps, steps[ok], ndvi[i, ok])
+    mean, sd = float(filled[split == "train"].mean()), float(filled[split == "train"].std())
+    data = {"class_names": [str(c) for c in z["class_names"]], "doy": z["doy"],
             "examples": [{"name": str(z["example_classes"][k]), "row": int(z[f"example{k}_row"]),
                           "doy": z[f"example{k}_doy"], "ndvi": z[f"example{k}_ndvi"], "clear": z[f"example{k}_clear"]}
                          for k in range(len(z["example_classes"]))]}
     for name in SPLITS:
         keep = split == name
-        data["x_" + name], data["y_" + name] = x[keep], future[keep]
-        data["crop_" + name], data["ndvi_" + name] = z["y"][keep], ndvi[keep]
+        data["ndvi_" + name] = ndvi[keep]
+        data["x_" + name] = ((filled[keep] - mean) / sd)[:, None].astype(np.float32)
+        data["y_" + name] = z["y"][keep]
     for e in data["examples"]:                          # row of the example among the test fields
         e["row"] = int(np.cumsum(split == "test")[e["row"]] - 1)
     return data
@@ -266,198 +257,35 @@ def show_acquisitions(data):
     plt.show()
 
 
-def persistence_forecast(x):
-    """Persistence: the last clear NDVI of each step, for the 6 leads. x (N, 3, 73) -> (N, 73, 6)."""
-    return np.repeat(x[:, 0, :, None], N_LEADS, axis=2)
-
-
-def _mean_curve(data, crops=None):
-    """Mean standardised NDVI of each step over the training fields (of each crop if crops is given; the region for a
-    crop without training fields), interpolated over the steps without any acquisition (before mid-2017 Sentinel-2B
-    was not yet operational: one acquisition every 10 days, so every other 5-day step is empty)."""
-    std = (data["ndvi_train"] - data["ndvi_mean"]) / data["ndvi_sd"]
-    steps = np.arange(std.shape[1])
-
-    def mean_of(rows):
+def plot_class_curves(data):
+    """Median NDVI of each crop over 2017 (training fields; band: quartiles), and the number of fields."""
+    names, doy = data["class_names"], data["doy"]
+    fig, (ax, bx) = plt.subplots(1, 2, figsize=(12, 3.4), width_ratios=[2.2, 1])
+    for k, name in enumerate(names):
+        series = data["ndvi_train"][data["y_train"] == k]
+        if len(series) < 5:
+            continue
         with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)
-            m = np.nanmean(rows, axis=0)
-        ok = np.isfinite(m)
-        return np.interp(steps, steps[ok], m[ok]).astype(np.float32)
-
-    if crops is None:
-        return mean_of(std)
-    return np.stack([mean_of(std[data["crop_train"] == k]) if (data["crop_train"] == k).sum() >= 5 else mean_of(std)
-                     for k in range(len(data["class_names"]))])
-
-
-def _at_leads(curve):
-    """(..., 73) curve -> (..., 73, 6): its value 1 to 6 steps later (NaN after the end of the year)."""
-    out = np.full(curve.shape + (N_LEADS,), np.nan, np.float32)
-    for h in range(1, N_LEADS + 1):
-        out[..., :-h, h - 1] = curve[..., h:]
-    return out
-
-
-def regional_mean_forecast(data, split):
-    """The mean season of the region: mean NDVI of the training fields at the date of each forecast."""
-    n = data["x_" + split].shape[0]
-    return np.broadcast_to(_at_leads(_mean_curve(data)), (n, STEPS, N_LEADS)).copy()
-
-
-def crop_mean_forecast(data, split):
-    """The mean season of the declared crop: mean NDVI of the training fields of the same crop."""
-    return _at_leads(_mean_curve(data, crops=True))[data["crop_" + split]]
-
-
-def with_crop_input(data):
-    """A copy of the forecasting data whose inputs get 9 more channels: the declared crop of the field (one-hot), the
-    same at every step."""
-    out = dict(data)
-    n_classes = len(data["class_names"])
-    for split in SPLITS:
-        x = data["x_" + split]
-        onehot = np.eye(n_classes, dtype=np.float32)[data["crop_" + split]]
-        out["x_" + split] = np.concatenate([x, np.repeat(onehot[:, :, None], x.shape[2], axis=2)], axis=1)
-    return out
-
-
-def forecast_errors(pred, y, scale=1.0):
-    """Mean absolute error of each lead (6,), over the valid targets, multiplied by `scale` (ndvi_sd: in NDVI)."""
-    valid = np.isfinite(y) & np.isfinite(pred)
-    return np.array([np.abs(pred[..., h] - y[..., h])[valid[..., h]].mean() for h in range(y.shape[-1])]) * scale
-
-
-def predict_forecaster(model, x, device="cpu", batch_size=1024):
-    """Forecasts of a network for the windows x (N, channels, steps): (N, steps, leads) array."""
-    model.eval()
-    out = []
-    with torch.no_grad():
-        for i in range(0, len(x), batch_size):
-            out.append(model(torch.as_tensor(x[i:i + batch_size]).to(device)).cpu().numpy())
-    return np.concatenate(out)
-
-
-def train_forecaster(model, data, loss_function, epochs=20, device="cpu", lr=3e-3, batch_size=256, seed=0):
-    """Train a forecaster with your loss_function(pred, target): Adam, batches of 256 windows, gradient clipping at 1,
-    backpropagation through all the steps. The weights of the epoch with the lowest mean absolute error on the
-    validation fields (FRH03) are
-    kept (error in NDVI). Returns the history {"loss": [...], "valid_mae": [...]}."""
-    torch.manual_seed(seed)
-    rng = np.random.default_rng(seed)
-    model.to(device)
-    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
-    x = torch.as_tensor(data["x_train"]).to(device)
-    y = torch.as_tensor(data["y_train"]).to(device)
-    history = {"loss": [], "valid_mae": []}
-    best, best_state = np.inf, None
-    for epoch in range(epochs):
-        model.train()
-        order = rng.permutation(len(x))
-        total, count = 0.0, 0
-        for i in range(0, len(order), batch_size):
-            batch = torch.as_tensor(order[i:i + batch_size]).to(device)
-            loss = loss_function(model(x[batch]), y[batch])
-            optimizer.zero_grad()
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            optimizer.step()
-            total += loss.item() * len(batch)
-            count += len(batch)
-        mae = float(forecast_errors(predict_forecaster(model, data["x_valid"], device), data["y_valid"]).mean() * data.get("ndvi_sd", 1.0))
-        history["loss"].append(total / count)
-        history["valid_mae"].append(mae)
-        if mae < best:
-            best, best_state = mae, {k: v.detach().clone() for k, v in model.state_dict().items()}
-        print(f"epoch {epoch + 1:3d}: training loss {total / count:.4f}, validation error {mae:.4f}")
-    model.load_state_dict(best_state)
-    print(f"kept: epoch {int(np.argmin(history['valid_mae'])) + 1} (validation error {best:.4f})")
-    return history
-
-
-# ---------- Part 2: display ----------
-
-def plot_lead_errors(errors, title="test fields (FRH04)"):
-    """Mean absolute error (NDVI) against the lead time, one line per method: {name: (6,) array}."""
-    fig, ax = plt.subplots(figsize=(6.5, 3.4))
-    days = np.arange(1, N_LEADS + 1) * STEP_DAYS
-    for name, e in errors.items():
-        ax.plot(days, e, "o-", label=name)
-    ax.set_xticks(days)
-    ax.set_xlabel("lead time (days)")
-    ax.set_ylabel("mean absolute error (NDVI)")
-    ax.set_title(title, fontsize=9)
-    ax.set_ylim(0, None)
-    ax.legend(fontsize=8)
-    plt.tight_layout()
-    plt.show()
-
-
-def plot_error_by_date(preds, y, scale, lead=3):
-    """Mean absolute error (NDVI) at one lead (in steps) against the date of issue, one line per method."""
-    fig, ax = plt.subplots(figsize=(10, 3.2))
-    day = np.arange(STEPS) * STEP_DAYS + 1
-    valid = np.isfinite(y[..., lead - 1])
-    for name, p in preds.items():
-        ok = valid & np.isfinite(p[..., lead - 1])
-        err = np.where(ok, np.abs(p[..., lead - 1] - y[..., lead - 1]), 0.0)
-        has = ok.sum(0) > 0                             # steps without any observation are skipped, not broken
-        ax.plot(day[has], err.sum(0)[has] / ok.sum(0)[has] * scale, label=name)
+            warnings.simplefilter("ignore", RuntimeWarning)          # steps that no field observed
+            q1, q2, q3 = np.nanpercentile(series, [25, 50, 75], axis=0)
+        ok = np.isfinite(q2)
+        ax.plot(doy[ok], q2[ok], color=CLASS_COLORS[k % len(CLASS_COLORS)], lw=1.5, label=name)
+        ax.fill_between(doy[ok], q1[ok], q3[ok], color=CLASS_COLORS[k % len(CLASS_COLORS)], alpha=0.10)
     ax.set_xticks([1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335])
     ax.set_xticklabels(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"])
-    ax.set_xlabel("date of issue (2017)")
-    ax.set_ylabel(f"error at {STEP_DAYS * lead} days (NDVI)")
-    ax.legend(fontsize=8)
-    plt.tight_layout()
-    plt.show()
-
-
-def plot_errors_by_crop(preds, data, split="test", lead=3):
-    """Mean absolute error (NDVI) at one lead for each declared crop, one bar per method."""
-    y, crops, names = data["y_" + split][..., lead - 1], data["crop_" + split], data["class_names"]
-    present = [k for k in range(len(names)) if (crops == k).sum() >= 5]
-    fig, ax = plt.subplots(figsize=(10, 3.2))
-    width = 0.8 / len(preds)
-    for j, (name, p) in enumerate(preds.items()):
-        e = []
-        for k in present:
-            ok = (crops == k)[:, None] & np.isfinite(y) & np.isfinite(p[..., lead - 1])
-            e.append(np.abs(p[..., lead - 1] - y)[ok].mean() * data["ndvi_sd"])
-        ax.bar(np.arange(len(present)) + j * width, e, width, label=name)
-    ax.set_xticks(np.arange(len(present)) + 0.4 - width / 2)
-    ax.set_xticklabels([f"{names[k].replace(' ', chr(10))}\n({(crops == k).sum()} fields)" for k in present], fontsize=7)
-    ax.set_ylabel(f"error at {STEP_DAYS * lead} days (NDVI)")
-    ax.legend(fontsize=8)
-    plt.tight_layout()
-    plt.show()
-
-
-def plot_forecast_example(data, preds, n, issues=(18, 30, 40, 50), split="test"):
-    """One field n: the clear NDVI (dots), the input carried forward (grey steps) and, for a few dates of issue (step
-    indices), the 6 forecasts of each method; values in NDVI."""
-    sd, mean = data["ndvi_sd"], data["ndvi_mean"]
-    day = data["doy"]
-    x, obs = data["x_" + split][n, 0] * sd + mean, data["ndvi_" + split][n]
-    fig, ax = plt.subplots(figsize=(10, 3.4))
-    ax.step(day, x, where="post", color="0.6", lw=1, label="input: last clear NDVI")
-    ax.plot(day, obs, "o", color="black", ms=2.5, label="clear NDVI")
-    colors = plt.rcParams["axes.prop_cycle"].by_key()["color"]
-    leads = np.arange(1, N_LEADS + 1) * STEP_DAYS
-    for j, (name, p) in enumerate(preds.items()):
-        for k, s in enumerate(issues):
-            ax.plot(day[s] + leads, p[n, s] * sd + mean, "-", color=colors[j], lw=1.6, label=name if k == 0 else None)
-    for s in issues:
-        ax.axvline(day[s], color="0.85", lw=0.8, zorder=0)
-    ax.set_title(f"test field {n}, {data['class_names'][data['crop_' + split][n]]}; vertical lines: dates of issue",
-                 fontsize=9)
-    ax.set_xlabel("day of 2017")
     ax.set_ylabel("NDVI")
-    ax.legend(fontsize=8, ncol=4, loc="upper left")
+    ax.legend(fontsize=7, ncol=2)
+    counts = np.bincount(data["y_train"], minlength=len(names))
+    bx.barh(range(len(names)), counts, color=[CLASS_COLORS[k % len(CLASS_COLORS)] for k in range(len(names))])
+    bx.set_yticks(range(len(names)))
+    bx.set_yticklabels(names, fontsize=8)
+    bx.invert_yaxis()
+    bx.set_xlabel("fields (training, FRH01)")
     plt.tight_layout()
     plt.show()
 
 
-# ---------- Part 3: BreizhCrops, classification ----------
+# ---------- Part 2: BreizhCrops, the benchmark input ----------
 
 PRETRAINED = ["LSTM", "TempCNN", "Transformer"]
 
@@ -465,7 +293,7 @@ PRETRAINED = ["LSTM", "TempCNN", "Transformer"]
 def load_classification():
     """The input of the BreizhCrops benchmark: 45 acquisitions of 2017 drawn at random and sorted, 13 bands of
     Sentinel-2 L1C (reflectance, clouds included), the declared crop (9 classes). Same fields and splits as
-    load_forecasting. x_* (N, 13, 45) float32 standardised per band with the training fields (for your networks);
+    load_ndvi_series. x_* (N, 13, 45) float32 standardised per band with the training fields (for your networks);
     raw_* (N, 45, 13) as the package gives it (for its pretrained models); y_* (N,); class_names, bands;
     pretrained_*: {model: predicted classes} of the package's pretrained models (trained on about 500,000 fields of
     FRH01-FRH03), computed once with prepare_breizhcrops.py."""
@@ -485,36 +313,15 @@ def load_classification():
     return data
 
 
-def plot_class_curves(data):
-    """Median NDVI of each crop over 2017 (training fields; band: quartiles), and the number of fields."""
-    names, doy = data["class_names"], data["doy"]
-    fig, (ax, bx) = plt.subplots(1, 2, figsize=(12, 3.4), width_ratios=[2.2, 1])
-    for k, name in enumerate(names):
-        series = data["ndvi_train"][data["crop_train"] == k]
-        if len(series) < 5:
-            continue
-        with np.errstate(all="ignore"), warnings.catch_warnings():
-            warnings.simplefilter("ignore", RuntimeWarning)          # steps that no field observed
-            q1, q2, q3 = np.nanpercentile(series, [25, 50, 75], axis=0)
-        ok = np.isfinite(q2)
-        doy_ok, q1, q2, q3 = doy[ok], q1[ok], q2[ok], q3[ok]
-        ax.plot(doy_ok, q2, color=CLASS_COLORS[k % len(CLASS_COLORS)], lw=1.5, label=name)
-        ax.fill_between(doy_ok, q1, q3, color=CLASS_COLORS[k % len(CLASS_COLORS)], alpha=0.10)
-    ax.set_xticks([1, 32, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335])
-    ax.set_xticklabels(["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"])
-    ax.set_ylabel("NDVI")
-    ax.legend(fontsize=7, ncol=2)
-    counts = np.bincount(data["crop_train"], minlength=len(names))
-    bx.barh(range(len(names)), counts, color=[CLASS_COLORS[k % len(CLASS_COLORS)] for k in range(len(names))])
-    bx.set_yticks(range(len(names)))
-    bx.set_yticklabels(names, fontsize=8)
-    bx.invert_yaxis()
-    bx.set_xlabel("fields (training, FRH01)")
-    plt.tight_layout()
-    plt.show()
+def random_forest(features_train, y_train, features_test, seed=0):
+    """Random forest of 500 trees, classes weighted by their inverse frequency: predicted classes of features_test."""
+    from sklearn.ensemble import RandomForestClassifier
+    rf = RandomForestClassifier(n_estimators=500, class_weight="balanced", random_state=seed, n_jobs=-1)
+    rf.fit(features_train, y_train)
+    return rf.predict(features_test)
 
 
-# ---------- Networks (parts 2 and 3) ----------
+# ---------- Part 2: networks ----------
 
 def copy_torch_gru(cell, gru):
     """Copy the weights of a one-layer torch.nn.GRU into your GRUCell (attributes Wz, Uz, Wr, Ur, W, U). PyTorch
@@ -596,7 +403,7 @@ def train(model, data, epochs=30, device="cpu", lr=3e-3, batch_size=64, seed=0):
     return history
 
 
-# ---------- Part 3: display ----------
+# ---------- Part 2: display ----------
 
 def plot_f1(results, classes):
     """F1 of each class for each method: {method: scores()}."""
