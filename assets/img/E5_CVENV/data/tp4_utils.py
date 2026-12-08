@@ -6,6 +6,7 @@ import inspect
 import os
 import shutil
 import sys
+import time
 import urllib.request
 import warnings
 import zipfile
@@ -15,7 +16,7 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-__version__ = "2026.7"
+__version__ = "2026.8"
 
 _data_url = None          # course website, set by setup(); "_" so that `from tp4_utils import *` does not overwrite
                           # the DATA_URL of the notebook
@@ -498,3 +499,104 @@ def plot_confusion(confusion, classes, title=""):
     plt.show()
 
 
+
+
+# ---------- Checks of the exercises (called at the end of each exercise cell) ----------
+
+def check_wls_fit(wls_fit, X, y, clear):
+    """wls_fit must give the coefficients of ordinary least squares on the clear dates only."""
+    beta = wls_fit(X, y, clear)
+    reference, *_ = np.linalg.lstsq(X[clear], y[clear], rcond=None)
+    assert np.shape(beta) == (X.shape[1],) and np.all(np.isfinite(beta)), beta
+    assert np.allclose(beta, reference, atol=1e-8), (beta, reference)
+    print("wls_fit: OK")
+
+
+def check_break_test(break_test, t, date, y_forest, clear_forest, y_cut, clear_cut):
+    """No break for the forest pixel (also with m = 2), the break of the cut stand on 3 May 2019."""
+    assert break_test(t, y_forest, clear_forest)[3] == -1, "the forest pixel should have no break"
+    assert break_test(t, y_forest, clear_forest, m=2)[3] == -1, \
+        "flags must be consecutive: reset the run on a clear date without a flag"
+    brk = break_test(t, y_cut, clear_cut)[3]
+    assert brk >= 0, "the cut stand should have a break"
+    assert date[brk] == 20190503, f"break found on {date_text(date[brk])}: check the rule (first date of the run)"
+    print("break_test: OK")
+
+
+def check_change_map(change_map, ndvi, t, design):
+    """change_map on the forest window must equal break_map (given, vectorised)."""
+    start = time.time()
+    years = change_map(ndvi["forest"], ndvi["forest_clear"], t)
+    print(f"forest window: {time.time() - start:.1f} s")
+    reference = break_map(ndvi["forest"], ndvi["forest_clear"], t, design)
+    assert np.shape(years) == reference.shape, np.shape(years)
+    assert np.array_equal(np.isnan(years), np.isnan(reference)), \
+        "not the same pixels with a break as break_map: NaN where break_test returns -1"
+    assert np.allclose(years[~np.isnan(reference)], reference[~np.isnan(reference)]), \
+        "store the decimal year of the break, t[index], not the index"
+    print("change_map: OK")
+
+
+def check_rnn_cell(RNNCell):
+    """h_t = tanh(W h_{t-1} + U u_t) on random inputs."""
+    cell = RNNCell(3, 8)
+    u, h = torch.randn(4, 3), torch.randn(4, 8)
+    assert cell(u, h).shape == (4, 8)
+    assert torch.allclose(cell(u, h), torch.tanh(cell.W(h) + cell.U(u))), "h_t = tanh(W h_{t-1} + U u_t)"
+    print("RNNCell: OK")
+
+
+def check_classifier(Classifier, RNNCell, x, device="cpu"):
+    """Shape of the scores, h_0 = 0 and every step in order (a series of 3 steps by hand), no softmax, every channel,
+    the state on the device of x."""
+    model = Classifier(RNNCell(1, 32))
+    x = torch.as_tensor(x[:6])
+    n_classes = model.head.out_features
+    assert model(x).shape == (6, n_classes), model(x).shape
+    with torch.no_grad():
+        h = torch.zeros(6, 32)
+        for step in range(3):
+            h = model.cell(x[:, :, step], h)
+        try:
+            short = model(x[:, :, :3])
+        except IndexError:
+            raise AssertionError("loop over range(x.shape[2]) steps, not a fixed number") from None
+        assert not torch.allclose(short.sum(1), torch.ones(6)), "return the scores before the softmax"
+        assert torch.allclose(short, model.head(h), atol=1e-6), "start from h = 0 and use every step in order"
+        try:                                            # every channel: the input of 2.7 has 13
+            assert Classifier(RNNCell(13, 32))(torch.randn(2, 13, 5)).shape == (2, n_classes)
+        except RuntimeError:
+            raise AssertionError("use every channel of step t: x[:, :, t]") from None
+        try:                                            # the same model on the device of the training
+            model.to(device)(x.to(device))
+        except RuntimeError as error:
+            raise AssertionError(f"on the {device} device: create h with device=x.device ({error})") from None
+    print("Classifier: OK,", sum(p.numel() for p in model.parameters()), "weights")
+
+
+def check_gru_cell(GRUCell):
+    """The final state of your cell equals that of torch.nn.GRU with the same weights, on random series."""
+    torch.manual_seed(0)
+    reference, cell = torch.nn.GRU(3, 32, batch_first=True), GRUCell(3, 32)
+    copy_torch_gru(cell, reference)
+    series = torch.randn(5, 40, 3)
+    h = torch.zeros(5, 32)
+    with torch.no_grad():
+        for step in range(40):
+            h = cell(series[:, step], h)
+        expected = reference(series)[1][0]
+    assert h.shape == (5, 32), h.shape
+    assert torch.allclose(h, expected, atol=1e-5), f"largest difference {(h - expected).abs().max():.2e}"
+    print("GRUCell: OK")
+
+
+def check_harmonic_features(harmonic_features, design, series):
+    """Three fields against ordinary least squares on their clear steps."""
+    features = harmonic_features(series["ndvi_test"][:3], series["doy"], 2)
+    assert np.shape(features) == (3, 5), np.shape(features)
+    X = design((series["doy"] - 1) / 365.0, 2, trend=False)
+    for i in range(3):
+        clear = np.isfinite(series["ndvi_test"][i])
+        expected, *_ = np.linalg.lstsq(X[clear], series["ndvi_test"][i][clear], rcond=None)
+        assert np.allclose(features[i], expected, atol=1e-6), f"field {i}: fit only on the clear steps"
+    print("harmonic_features: OK")
